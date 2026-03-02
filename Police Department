@@ -1,0 +1,1189 @@
+from doctest import Example
+
+import discord
+from discord.ext import commands
+
+# Define your rank hierarchy (lowest to highest)
+# Ensure these names match your Discord role names exactly
+RANK_HIERARCHY = {
+"Cadet": 0,
+"Officer": 1,
+ "Sergeant": 2,
+"Lieutenant": 3,
+ "Captain": 4,
+"Detective": 5,
+"Chief": 6,
+"Deputy Chief": 7,
+"Assistant Chief": 8,
+"Commissioner": 9,
+"Deputy Commissioner": 10,
+"Assistant Commissioner": 11,
+"Superintendent": 12,
+"Deputy Superintendent": 13,
+"Assistant Superintendent": 14,
+"Junior Internal Affairs": 15, 
+"Senior Internal Affairs": 16,
+"Head of Internal Affairs": 17,
+"Junior SWAT": 18,
+"Senior SWAT": 19,
+"Head of SWAT": 20,
+"Junior K9 Unit": 21,
+"Senior K9 Unit": 22,
+"Head of K9 Unit": 23,
+"Junior Traffic Division": 24,
+"Senior Traffic Division": 25,
+"Head of Traffic Division": 26,
+"Training Officer": 27,
+"Public Relations Officer": 28,
+"High Command": 29,
+"Seinor High Command" : 30} 
+
+# Configuration
+TOKEN = 'YOUR_BOT_TOKEN_HERE'
+LOG_CHANNEL_ID = 123456789012345678  # Replace with your logging channel ID
+COMMAND_PREFIX = "!"
+
+intents = discord.Intents.default()
+intents.members = True  # Required to manage roles
+intents.message_content = True 
+
+bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents)
+
+@bot.event
+async def on_ready():
+    print(f'Police Department Bot is online as {bot.user}')
+
+@bot.command()
+@commands.has_any_role("Captain", "Admin","Internal Affairs") # Only high ranks can promote
+async def promote(ctx, member: discord.Member):
+    guild = ctx.guild
+    current_role = None
+    next_role = None
+
+    # Identify the member's current rank from the hierarchy
+    for i, rank_name in enumerate(RANK_HIERARCHY):
+        role = discord.utils.get(member.roles, name=rank_name)
+        if role:
+            current_role = role
+            if i + 1 < len(RANK_HIERARCHY):
+                next_role = discord.utils.get(guild.roles, name=RANK_HIERARCHY[i+1])
+            break
+    
+    # If no rank found, start them at the first rank
+    if not current_role:
+        next_role = discord.utils.get(guild.roles, name=RANK_HIERARCHY[0])
+
+    if next_role:
+        try:
+            if current_role:
+                await member.remove_roles(current_role)
+            await member.add_roles(next_role)
+            
+            # Success Message
+            embed = discord.Embed(title="Promotion Issued", color=discord.Color.blue())
+            embed.add_field(name="Officer", value=member.mention, inline=True)
+            embed.add_field(name="New Rank", value=next_role.name, inline=True)
+            embed.set_footer(text=f"Promoted by {ctx.author.display_name}")
+            
+            await ctx.send(f"✅ {member.mention} has been promoted to **{next_role.name}**!")
+            
+            # Logging to a specific channel
+            log_channel = bot.get_channel(LOG_CHANNEL_ID) (Example)
+            if log_channel:
+                await log_channel.send(embed=embed)
+                
+        except discord.Forbidden:
+            await ctx.send("❌ I do not have permission to manage roles. Check my role hierarchy position.")
+    else:
+        await ctx.send(f"❌ {member.display_name} is already at the highest rank or no next rank found.")
+
+@promote.error
+async def promote_error(ctx, error):
+    if isinstance(error, commands.MissingAnyRole):
+        await ctx.send("❌ You do not have permission to issue promotions.")
+
+bot.run(TOKEN)
+
+# Infraction
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+import sqlite3
+import time
+
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect('police_data.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS infractions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            userId TEXT,
+            issuerId TEXT,
+            reason TEXT,
+            type TEXT,
+            timestamp INTEGER
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+class Infraction(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    # Create a base command group for /infraction
+    infraction_group = app_commands.Group(name="infraction", description="Manage officer disciplinary actions")
+
+    @infraction_group.command(name="add", description="Issue a new infraction")
+    @app_commands.describe(target="The officer", type="Violation Type", reason="Why?")
+    @app_commands.choices(type=[
+        app_commands.Choice(name="Warning", value="Warning"),
+        app_commands.Choice(name="Strike", value="Strike")
+    ])
+    @app_commands.default_permissions(moderate_members=True)
+    async def add(self, interaction: discord.Interaction, target: discord.User, type: str, reason: str):
+        conn = sqlite3.connect('police_data.db')
+        cursor = conn.cursor()
+        
+        # 1. Log to DB
+        timestamp = int(time.time() * 1000)
+        cursor.execute(
+            'INSERT INTO infractions (userId, issuerId, reason, type, timestamp) VALUES (?, ?, ?, ?, ?)',
+            (str(target.id), str(interaction.user.id), reason, type, timestamp)
+        )
+        conn.commit()
+
+        # 2. Count current strikes
+        cursor.execute('SELECT COUNT(*) FROM infractions WHERE userId = ? AND type = "Strike"', (str(target.id),))
+        total_strikes = cursor.fetchone()[0]
+        conn.close()
+
+        # Build Embed
+        embed_color = discord.Color.red() if type == "Strike" else discord.Color.yellow()
+        embed = discord.Embed(title="⚖️ Infraction Issued", color=embed_color, timestamp=interaction.created_at)
+        embed.add_field(name="Officer", value=target.mention, inline=True)
+        embed.add_field(name="Total Strikes", value=f"`{total_strikes}`", inline=True)
+        embed.add_field(name="Reason", value=reason, inline=False)
+
+        # Notify officer in DMs
+        try:
+            await target.send(f"⚠️ You received a **{type}** in the Police Department.\n**Reason:** {reason}")
+        except discord.Forbidden:
+            pass # DMs are closed
+
+        await interaction.response.send_message(embed=embed)
+
+    @infraction_group.command(name="history", description="View an officer's record")
+    @app_commands.describe(target="The officer")
+    async def history(self, interaction: discord.Interaction, target: discord.User):
+        conn = sqlite3.connect('police_data.db')
+        cursor = conn.cursor()
+        cursor.execute('SELECT type, reason, timestamp FROM infractions WHERE userId = ? ORDER BY timestamp DESC LIMIT 5', (str(target.id),))
+        rows = cursor.fetchall()
+        conn.close()
+
+        if not rows:
+            return await interaction.response.send_message("This officer has a clean record.", ephemeral=True)
+
+        history_text = ""
+        for r_type, r_reason, r_ts in rows:
+            unix_ts = int(r_ts / 1000)
+            history_text += f"• **{r_type}**: {r_reason} (<t:{unix_ts}:R>)\n"
+
+        embed = discord.Embed(title=f"📋 Disciplinary Record: {target.name}", description=history_text, color=0x2b2d31)
+        embed.set_footer(text="Showing last 5 infractions")
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+async def setup(bot):
+    await bot.add_cog(Infraction(bot))
+
+ #--- AUTO-DEMOTION LOGIC ---
+import discord
+from discord import app_commands
+import sqlite3
+
+# --- Configuration ---
+STRIKE_LIMIT = 3
+HIGH_ROLES = ["Police Captain", "Police Sergeant", "Police Officer"]
+SUSPENDED_ROLE_NAME = "Suspended"
+
+# --- Add this inside your /infraction add command ---
+
+# 1. Count current strikes from SQLite
+conn = sqlite3.connect('police_data.db')
+cursor = conn.cursor()
+cursor.execute('SELECT COUNT(*) FROM infractions WHERE userId = ? AND type = "Strike"', (str(target.id),))
+strike_result = cursor.fetchone()
+strike_count = strike_result[0] if strike_result else 0
+conn.close()
+
+# 2. Check for Auto-Demotion
+if strike_count >= STRIKE_LIMIT:
+    try:
+        # Get member object to modify roles
+        guild_member = interaction.guild.get_member(target.id) or await interaction.guild.fetch_member(target.id)
+        
+        # Identify roles to remove and the role to add
+        roles_to_remove = [r for r in guild_member.roles if r.name in HIGH_ROLES]
+        suspended_role = discord.utils.get(interaction.guild.roles, name=SUSPENDED_ROLE_NAME)
+
+        # Safety Check: Can the bot actually modify this user?
+        if guild_member.top_role >= interaction.guild.me.top_role:
+            embed.set_footer(text="⚠️ Auto-demotion failed: Officer has a higher role than the bot.")
+        else:
+            # Perform role changes
+            if roles_to_remove:
+                await guild_member.remove_roles(*roles_to_remove)
+            if suspended_role:
+                await guild_member.add_roles(suspended_role)
+
+            # Update embed with the action taken
+            embed.add_field(
+                name="🚨 AUTOMATIC ACTION", 
+                value=f"Officer reached **{STRIKE_LIMIT} strikes**. All high ranks removed and moved to **{SUSPENDED_ROLE_NAME}**.",
+                inline=False
+            )
+            embed.color = discord.Color.from_rgb(255, 0, 0) # Force bright red alert
+
+    except discord.Forbidden:
+        embed.set_footer(text="❌ Error: Bot lacks 'Manage Roles' permission.")
+    except Exception as e:
+        print(f"Demotion Error: {e}")
+
+
+
+        # --- Deployments ---   
+import os
+import discord
+import httpx  # Faster, async alternative to requests
+import asyncio
+from discord.ext import commands
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class DeployBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents, help_command=commands.MinimalHelpCommand())
+        
+        # Config
+        self.github_token = os.getenv("GITHUB_TOKEN")
+        self.repo_owner = "your-username"
+        self.repo_name = "your-repo"
+        self.workflow_id = "deploy.yml"
+        self.base_url = f"https://api.github.com{self.repo_owner}/{self.repo_name}"
+
+    async def setup_hook(self):
+        print(f"Logged in as {self.user} | Ready to deploy.")
+
+bot = DeployBot()
+
+@bot.command(name="deploy")
+@commands.has_permissions(administrator=True)
+async def deploy(ctx, env: str = "production", branch: str = "main"):
+    """Advanced deployment trigger with real-time status polling."""
+    
+    # 1. Create Status Embed
+    embed = discord.Embed(
+        title="🚀 Deployment Initiated! All Police are needed if you are able to join!",
+        description=f"Triggering **{env}** deployment from `{branch}`...",
+        location="High Rock Park"
+        color=discord.Color.blue()
+    )
+    msg = await ctx.send(embed=embed)
+
+    headers = {
+        "Authorization": f"Bearer {bot.github_token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    
+    async with httpx.AsyncClient() as client:
+        # 2. Trigger the Workflow
+        dispatch_url = f"{bot.base_url}/actions/workflows/{bot.workflow_id}/dispatches"
+        data = {"ref": branch, "inputs": {"environment": env}}
+        
+        resp = await client.post(dispatch_url, headers=headers, json=data)
+        
+        if resp.status_code != 204:
+            embed.title = "❌ Deployment Failed to Start"
+            embed.description = f"GitHub API Error: {resp.status_code}"
+            embed.color = discord.Color.red()
+            return await msg.edit(embed=embed)
+
+        # 3. Poll for Status (Wait for the run to appear and finish)
+        embed.description = "✅ Workflow dispatched. Waiting for logs..."
+        embed.color = discord.Color.gold()
+        await msg.edit(embed=embed)
+        
+        await asyncio.sleep(5) # Give GitHub a moment to register the run
+        
+        run_url = f"{bot.base_url}/actions/runs?per_page=1"
+        for _ in range(20): # Poll for ~2 minutes
+            run_resp = await client.get(run_url, headers=headers)
+            run_data = run_resp.json()["workflow_runs"][0]
+            status = run_data["status"]
+            conclusion = run_data["conclusion"]
+            
+            if status == "completed":
+                if conclusion == "success":
+                    embed.title = "🎉 Deployment Successful"
+                    embed.color = discord.Color.green()
+                else:
+                    embed.title = "🔥 Deployment Failed"
+                    embed.color = discord.Color.red()
+                
+                embed.description = f"Result: **{conclusion}**\n[View Logs on GitHub]({run_data['html_url']})"
+                return await msg.edit(embed=embed)
+            
+            await asyncio.sleep(10)
+
+@deploy.error
+async def deploy_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("⛔ You don't have permission to trigger deployments.")
+
+bot.run(os.getenv("DISCORD_TOKEN"))
+
+        
+        #---Callsigns---
+import os
+import sqlite3
+import discord
+from discord.ext import commands
+from discord import app_commands
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class CallsignSystem(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.db_path = "registry.db"
+        self._init_db()
+
+    def _init_db(self):
+        """Initialize SQLite database for persistent storage."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS callsigns (
+                    user_id INTEGER PRIMARY KEY,
+                    callsign TEXT NOT NULL
+                )
+            """)
+            conn.commit()
+
+    async def update_nickname(self, member, callsign):
+        """Logic to format and apply the nickname safely."""
+        clean_name = member.display_name.split('] ')[-1]
+        formatted_nick = f"[{callsign.upper()}] {clean_name}"
+        
+        if len(formatted_nick) > 32:
+            return False, "Nickname exceeds 32 character limit."
+        
+        try:
+            await member.edit(nick=formatted_nick)
+            return True, formatted_nick
+        except discord.Forbidden:
+            return False, "Bot lacks permission (Role hierarchy issue)."
+
+    @commands.command(name="setcallsign", aliases=["scs"])
+    @commands.has_permissions(manage_nicknames=True)
+    async def set_callsign(self, ctx, member: discord.Member, callsign: str):
+        """Assigns a callsign and stores it in the database."""
+        success, result = await self.update_nickname(member, callsign)
+        
+        if success:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("INSERT OR REPLACE INTO callsigns VALUES (?, ?)", (member.id, callsign.upper()))
+            
+            embed = discord.Embed(title="Callsign Assigned", color=discord.Color.green())
+            embed.add_field(name="Member", value=member.mention)
+            embed.add_field(name="New Identity", value=f"`{result}`")
+            await ctx.send(embed=embed)
+        else:
+            await ctx.send(f"❌ **Error:** {result}")
+
+    @commands.command(name="registry")
+    async def view_registry(self, ctx):
+        """Displays all registered callsigns."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute("SELECT user_id, callsign FROM callsigns LIMIT 10")
+            rows = cursor.fetchall()
+
+        if not rows:
+            return await ctx.send("The registry is currently empty.")
+
+        embed = discord.Embed(title="Active Callsign Registry", color=discord.Color.blue())
+        list_str = "\n".join([f"<@{row[0]}>: **{row[1]}**" for row in rows])
+        embed.description = list_str
+        await ctx.send(embed=embed)
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member):
+        """Automatically re-apply callsign when a user rejoins."""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute("SELECT callsign FROM callsigns WHERE user_id = ?", (member.id,))
+            row = cursor.fetchone()
+            
+        if row:
+            await self.update_nickname(member, row[0])
+
+# Bot Setup
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+@bot.event
+async def on_ready():
+    await bot.add_cog(CallsignSystem(bot))
+    print(f"Callsign System Active as {bot.user}")
+
+bot.run(os.getenv("DISCORD_TOKEN"))
+
+#---Callsign Names---
+{"CADET-00",
+"Officer-00",
+
+        #---Special Assignments---
+import os
+import sqlite3
+import discord
+from discord.ext import commands
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class PoliceAssignments(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.members = True
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
+        self.db_path = "police_dept.db"
+        self._setup_db()
+
+    def _setup_db(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS assignments (
+                    user_id INTEGER PRIMARY KEY,
+                    division TEXT,
+                    status TEXT,
+                    last_updated DATETIME
+                )
+            """)
+
+bot = PoliceAssignments()
+
+@bot.command(name="assign")
+@commands.has_permissions(administrator=True)
+async def assign_division(ctx, member: discord.Member, division: str):
+    """Assigns an officer to a special division (e.g., SWAT, K9)."""
+    with sqlite3.connect(bot.db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO assignments (user_id, division, status, last_updated) VALUES (?, ?, ?, ?)",
+            (member.id, division.upper(), "OFF-DUTY", datetime.now())
+        )
+    
+    embed = discord.Embed(title="📋 Special Assignment", color=discord.Color.gold())
+    embed.add_field(name="Officer", value=member.mention)
+    embed.add_field(name="Division", value=division.upper())
+    await ctx.send(embed=embed)
+
+@bot.command(name="duty")
+async def toggle_duty(ctx, status: str = "ON"):
+    """Update duty status: !duty ON or !duty OFF."""
+    status = status.upper()
+    with sqlite3.connect(bot.db_path) as conn:
+        cursor = conn.execute("SELECT division FROM assignments WHERE user_id = ?", (ctx.author.id,))
+        row = cursor.fetchone()
+        
+        if not row:
+            return await ctx.send("❌ You are not registered in any special assignment division.")
+        
+        conn.execute(
+            "UPDATE assignments SET status = ?, last_updated = ? WHERE user_id = ?",
+            (status, datetime.now(), ctx.author.id)
+        )
+    
+    color = discord.Color.green() if status == "ON" else discord.Color.red()
+    await ctx.send(embed=discord.Embed(
+        description=f"🚨 **{row[0]} Unit** {ctx.author.mention} is now **{status}-DUTY**.",
+        color=color
+    ))
+
+@bot.command(name="roster")
+async def roster(ctx, division: str = None):
+    """View the active roster for a division."""
+    query = "SELECT user_id, status FROM assignments"
+    params = ()
+    if division:
+        query += " WHERE division = ?"
+        params = (division.upper(),)
+
+    with sqlite3.connect(bot.db_path) as conn:
+        rows = conn.execute(query, params).fetchall()
+
+    if not rows:
+        return await ctx.send("No officers found in the database.")
+
+    embed = discord.Embed(title=f"🚔 {division.upper() if division else 'Department'} Roster", color=discord.Color.blue())
+    for user_id, status in rows:
+        user = bot.get_user(user_id)
+        name = user.name if user else f"Unknown ({user_id})"
+        embed.add_field(name=name, value=f"Status: **{status}**", inline=False)
+    
+    await ctx.send(embed=embed)
+
+bot.run(os.getenv("DISCORD_TOKEN"))
+
+
+        #---Shift Changes---
+import os
+import sqlite3
+import discord
+from discord.ext import commands
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class ShiftBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.members = True
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
+        self.db_path = "shifts.db"
+        self._init_db()
+
+    def _init_db(self):
+        """Creates the shift log and active status tables."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS active_shifts (
+                    user_id INTEGER PRIMARY KEY,
+                    start_time DATETIME NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS shift_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
+                    start_time DATETIME,
+                    end_time DATETIME,
+                    duration_seconds INTEGER
+                )
+            """)
+
+bot = ShiftBot()
+
+@bot.command(name="clockin")
+async def clock_in(ctx):
+    """Starts a new shift."""
+    now = datetime.now()
+    try:
+        with sqlite3.connect(bot.db_path) as conn:
+            conn.execute("INSERT INTO active_shifts (user_id, start_time) VALUES (?, ?)", 
+                         (ctx.author.id, now))
+        
+        embed = discord.Embed(title="⏰ Shift Started", color=discord.Color.green())
+        embed.description = f"{ctx.author.mention} has clocked in at `{now.strftime('%H:%M:%S')}`."
+        await ctx.send(embed=embed)
+    except sqlite3.IntegrityError:
+        await ctx.send("❌ You are already clocked in!")
+
+@bot.command(name="clockout")
+async def clock_out(ctx):
+    """Ends the current shift and logs total time."""
+    now = datetime.now()
+    with sqlite3.connect(bot.db_path) as conn:
+        cursor = conn.execute("SELECT start_time FROM active_shifts WHERE user_id = ?", (ctx.author.id,))
+        row = cursor.fetchone()
+        
+        if not row:
+            return await ctx.send("❌ You are not currently clocked in.")
+        
+        start_time = datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S.%f')
+        duration = now - start_time
+        seconds = int(duration.total_seconds())
+        
+        # Move to history and remove from active
+        conn.execute("INSERT INTO shift_history (user_id, start_time, end_time, duration_seconds) VALUES (?, ?, ?, ?)",
+                     (ctx.author.id, start_time, now, seconds))
+        conn.execute("DELETE FROM active_shifts WHERE user_id = ?", (ctx.author.id,))
+    
+    hours, remainder = divmod(seconds, 3600)
+    minutes, _ = divmod(remainder, 60)
+    
+    embed = discord.Embed(title="🏁 Shift Ended", color=discord.Color.red())
+    embed.add_field(name="Duration", value=f"{hours}h {minutes}m")
+    embed.set_footer(text=f"End of Watch: {now.strftime('%H:%M:%S')}")
+    await ctx.send(embed=embed)
+
+@bot.command(name="stats")
+async def shift_stats(ctx, member: discord.Member = None):
+    """View total time served in shifts."""
+    target = member or ctx.author
+    with sqlite3.connect(bot.db_path) as conn:
+        row = conn.execute("SELECT SUM(duration_seconds) FROM shift_history WHERE user_id = ?", 
+                           (target.id,)).fetchone()
+    
+    total_seconds = row[0] or 0
+    hours = total_seconds // 3600
+    await ctx.send(f"📊 **{target.display_name}** has served a total of **{hours} hours** on duty.")
+
+bot.run(os.getenv("DISCORD_TOKEN"))
+
+
+        # ---Resignations---
+import os
+import sqlite3
+import discord
+from discord.ext import commands
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class ResignCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.db_path = "police_records.db" # Matches your previous database name
+
+    @commands.command(name="resign")
+    async def resign_officer(self, ctx):
+        """Allows an officer to officially resign and clears their data."""
+        
+        # 1. Verification Step
+        embed = discord.Embed(
+            title="⚠️ Resignation Confirmation",
+            description="Are you sure you want to resign? This will clear your badge, division status, and shift history.\n\nType **CONFIRM** to proceed.",
+            color=discord.Color.orange()
+        )
+        await ctx.send(embed=embed)
+
+        def check(m):
+            return m.author == ctx.author and m.content == "CONFIRM" and m.channel == ctx.channel
+
+        try:
+            # Wait 30 seconds for confirmation
+            await self.bot.wait_for('message', check=check, timeout=30.0)
+        except TimeoutError:
+            return await ctx.send("❌ Resignation cancelled (Timed out).")
+
+        # 2. Database Cleanup
+        with sqlite3.connect(self.db_path) as conn:
+            # Check if they exist first
+            cursor = conn.execute("SELECT badge_id, division FROM personnel WHERE user_id = ?", (ctx.author.id,))
+            row = cursor.fetchone()
+            
+            if not row:
+                return await ctx.send("❌ No personnel file found for you.")
+
+            badge, division = row
+            conn.execute("DELETE FROM personnel WHERE user_id = ?", (ctx.author.id,))
+            conn.execute("DELETE FROM active_shifts WHERE user_id = ?", (ctx.author.id,))
+            # Optional: Keep shift_history for legal/RP logs or delete with:
+            # conn.execute("DELETE FROM shift_history WHERE user_id = ?", (ctx.author.id,))
+
+        # 3. Role Removal (Optional: Define your Department Role ID)
+        # dept_role = ctx.guild.get_role(ROLE_ID_HERE)
+        # if dept_role in ctx.author.roles:
+        #     await ctx.author.remove_roles(dept_role)
+
+        # 4. Final Broadcast
+        exit_embed = discord.Embed(
+            title="🚨 End of Watch (EOW)",
+            description=f"Officer **{ctx.author.display_name}** has officially resigned.",
+            color=discord.Color.red(),
+            timestamp=datetime.now()
+        )
+        exit_embed.add_field(name="Former Badge", value=f"#{badge}")
+        exit_embed.add_field(name="Former Division", value=division)
+        exit_embed.set_footer(text="Thank you for your service.")
+        
+        await ctx.send(embed=exit_embed)
+
+# Integration with your existing bot.py
+# bot.add_cog(ResignCog(bot))
+
+
+#---database---
+
+import os
+import aiosqlite
+import discord
+from discord.ext import commands
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class PoliceDB(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.members = True
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
+        self.db_name = "police_master.db"
+
+    async def setup_hook(self):
+        """Initializes the multi-table database schema."""
+        async with aiosqlite.connect(self.db_name) as db:
+            # Table 1: Personnel Registry
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS officers (
+                    user_id INTEGER PRIMARY KEY,
+                    badge_id TEXT NOT NULL,
+                    division TEXT NOT NULL,
+                    rank TEXT DEFAULT 'Officer',
+                    joined_at DATETIME
+                )
+            """)
+            # Table 2: Duty Status & Shift Tracking
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS duty_status (
+                    user_id INTEGER PRIMARY KEY,
+                    status TEXT DEFAULT '10-7',
+                    last_clock_in DATETIME,
+                    FOREIGN KEY(user_id) REFERENCES officers(user_id)
+                )
+            """)
+            # Table 3: Permanent Shift Logs
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS shift_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
+                    start_time DATETIME,
+                    end_time DATETIME,
+                    total_seconds INTEGER
+                )
+            """)
+            await db.commit()
+        print(f"--- Police Database System Online ---")
+
+bot = PoliceDB()
+
+# --- ADMINISTRATIVE COMMANDS ---
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def add_officer(ctx, member: discord.Member, badge: str, *, division: str):
+    """Adds a new officer to the central database."""
+    async with aiosqlite.connect(bot.db_name) as db:
+        await db.execute("INSERT OR REPLACE INTO officers (user_id, badge_id, division, joined_at) VALUES (?, ?, ?, ?)",
+                         (member.id, badge, division.upper(), datetime.now()))
+        await db.execute("INSERT OR IGNORE INTO duty_status (user_id) VALUES (?)", (member.id,))
+        await db.commit()
+    await ctx.send(f"✅ **{member.display_name}** added to the {division.upper()} database (Badge #{badge}).")
+
+# --- DUTY & SHIFT COMMANDS ---
+@bot.command(name="10-8")
+async def clock_in(ctx):
+    """Starts a shift (On-Duty)."""
+    async with aiosqlite.connect(bot.db_name) as db:
+        # Check if registered
+        cursor = await db.execute("SELECT user_id FROM officers WHERE user_id = ?", (ctx.author.id,))
+        if not await cursor.fetchone():
+            return await ctx.send("❌ You are not registered in the police database.")
+
+        await db.execute("UPDATE duty_status SET status = '10-8', last_clock_in = ? WHERE user_id = ?",
+                         (datetime.now(), ctx.author.id))
+        await db.commit()
+    await ctx.send(f"🚨 **{ctx.author.display_name}** is now **10-8** (On-Duty).")
+
+@bot.command(name="10-7")
+async def clock_out(ctx):
+    """Ends a shift (Off-Duty) and logs hours."""
+    async with aiosqlite.connect(bot.db_name) as db:
+        cursor = await db.execute("SELECT last_clock_in FROM duty_status WHERE user_id = ?", (ctx.author.id,))
+        row = await cursor.fetchone()
+        
+        if not row or not row[0]:
+            return await ctx.send("❌ You were not clocked in.")
+
+        start_time = datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S.%f')
+        end_time = datetime.now()
+        duration = int((end_time - start_time).total_seconds())
+
+        await db.execute("INSERT INTO shift_logs (user_id, start_time, end_time, total_seconds) VALUES (?, ?, ?, ?)",
+                         (ctx.author.id, start_time, end_time, duration))
+        await db.execute("UPDATE duty_status SET status = '10-7', last_clock_in = NULL WHERE user_id = ?", (ctx.author.id,))
+        await db.commit()
+
+    await ctx.send(f"🏁 **{ctx.author.display_name}** is now **10-7**. Total time: `{duration // 60}` minutes.")
+
+# --- DATA RETRIEVAL ---
+@bot.command()
+async def profile(ctx, member: discord.Member = None):
+    """Queries the database for officer details."""
+    target = member or ctx.author
+    async with aiosqlite.connect(bot.db_name) as db:
+        cursor = await db.execute("""
+            SELECT o.badge_id, o.division, o.rank, d.status 
+            FROM officers o JOIN duty_status d ON o.user_id = d.user_id 
+            WHERE o.user_id = ?
+        """, (target.id,))
+        row = await cursor.fetchone()
+
+    if not row:
+        return await ctx.send("Officer not found.")
+
+    embed = discord.Embed(title=f"Police Profile: {target.display_name}", color=discord.Color.blue())
+    embed.add_field(name="Badge", value=f"#{row[0]}")
+    embed.add_field(name="Division", value=row[1])
+    embed.add_field(name="Status", value=f"**{row[3]}**")
+    await ctx.send(embed=embed)
+
+bot.run(os.getenv("DISCORD_TOKEN"))
+
+
+# --- Shift Hours---
+
+
+import os
+import aiosqlite
+import discord
+from discord.ext import commands
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class ShiftHours(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.db_name = "police_master.db"
+
+    async def get_time_string(self, seconds):
+        """Converts raw seconds into a readable H:M:S format."""
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{int(hours)}h {int(minutes)}m {int(seconds)}s"
+
+    @commands.command(name="shift_stats")
+    async def shift_stats(self, ctx, member: discord.Member = None):
+        """View total hours worked for yourself or another officer."""
+        target = member or ctx.author
+        async with aiosqlite.connect(self.db_name) as db:
+            cursor = await db.execute(
+                "SELECT SUM(total_seconds) FROM shift_logs WHERE user_id = ?", 
+                (target.id,)
+            )
+            row = await cursor.fetchone()
+            total_seconds = row[0] if row[0] else 0
+
+        time_str = await self.get_time_string(total_seconds)
+        embed = discord.Embed(title="📊 Individual Shift Report", color=discord.Color.blue())
+        embed.add_field(name="Officer", value=target.mention)
+        embed.add_field(name="Total Time Served", value=f"`{time_str}`")
+        await ctx.send(embed=embed)
+
+    @commands.command(name="leaderboard")
+    async def leaderboard(self, ctx):
+        """Displays the top 5 officers with the most hours."""
+        async with aiosqlite.connect(self.db_name) as db:
+            cursor = await db.execute("""
+                SELECT user_id, SUM(total_seconds) as total 
+                FROM shift_logs 
+                GROUP BY user_id 
+                ORDER BY total DESC 
+                LIMIT 5
+            """)
+            rows = await cursor.fetchall()
+
+        if not rows:
+            return await ctx.send("No shift data found in the database.")
+
+        embed = discord.Embed(title="🏆 Department Top Performers", color=discord.Color.gold())
+        
+        description = ""
+        for i, (user_id, total_seconds) in enumerate(rows, 1):
+            user = self.bot.get_user(user_id)
+            mention = user.mention if user else f"Unknown ({user_id})"
+            time_str = await self.get_time_string(total_seconds)
+            description += f"**{i}.** {mention} — `{time_str}`\n"
+        
+        embed.description = description
+        await ctx.send(embed=embed)
+
+# setup_hook in your main bot file would add this cog:
+# await bot.add_cog(ShiftHours(bot))
+
+
+#--- 10 Codes---
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+# 1. Properly formatted dictionary (Key: Value)
+(10 codes) = {
+    "10-0": "Caution / Use Caution",
+"10-1: Signal Weak",
+"10-2: Signal Good",
+"10-3: Stop Transmitting",
+"10-4: Affirmative",
+"10-5: Relay",
+"10-6: Busy",
+"10-7: Out of Service",
+"10-8: In Service",
+"10-9: Repeat",
+"10-10: Negative",
+"10-11: ___ On Duty",
+"10-12: Standby",
+"10-13: Existing Conditions",
+"10-14: Message or Information",
+"10-15: Message Delivered",
+"10-16: Reply to Message",
+"10-17: Enroute",
+"10-18: Urgent",
+"10-19: In Contact",
+"10-20: Location",
+"10-21: Call by Telephone",
+"10-22: Disregard",
+"10-23: On Scene",
+"10-24: Assignment Completed",
+"10-25: Report To/Meet",
+"10-26: Estimated Time of Arrival",
+"10-27: License Information",
+"10-28: Registration Information",
+"10-29: Warrant/Record Check",
+"10-30: Danger/Caution",
+"10-31: Pick Up",
+"10-32: ___ Units Needed",
+"10-33: Help Quick",
+"10-34: Time",
+"10-35: Vandalism",
+"10-36: Larceny",
+"10-37: Damage to Property",
+"10-38: Assault",
+"10-39: Juvenile Case",
+"10-40: Fight",
+"10-41: Beginning Tour of Duty",
+"10-42: Ending Tour of Duty",
+"10-43: Chase",
+"10-44: Riot",
+"10-45: Bomb Threat",
+"10-46: Bank Alarm",
+"10-47: Complete Assignment",
+"10-48: Detaining Subject/Expedite",
+"10-49: Drag Racing",
+"10-50: Motor Vehicle Accident",
+"10-51: Wrecker Needed",
+"10-52: Ambulance Needed",
+"10-53: Roadway Blocked",
+"10-54: Hit and Run",
+"10-55: Intoxicated Driver",
+"10-56: Intoxicated Pedestrian",
+"10-57: Intoxilyzer Operator",
+"10-58: Direct Traffic",
+"10-59: Escort",
+"10-60: Investigate Suspicious",
+"10-61: Traffic Stop",
+"10-62: Breaking and Entering",
+"10-63: Investigate __ at __",
+"10-64: Crime in Progress",
+"10-65: Armed Robbery",
+"10-66: Notify Medical Examiner",
+"10-67: Investigate Report of Death",
+"10-68: Livestock in Roadway",
+"10-69: Advise Present Telephone #",
+"10-70: Improperly ParkeVehicle",
+"10-71: Improper Use of Radio",
+"10-72: Prisoner in Custody",
+"10-73: Mental Subject",
+"10-74: Prison/Jail Break",
+"10-75: Wanted/Stolen",
+"10-76: Prowler",
+"10-77: Assist Fire Department",
+"10-78: Assist Other Department",
+"10-79: Civil Disturbance",
+"10-80: Domestic Disturbance",
+"10-81: Return to Office",
+"10-82: Person W/Gun ",
+"10-83: Silent Run",
+"10-84: Permission to Leave",
+"10-85: Stranded Motorist",
+"10-86: Personnel in Area",
+"10-87: Message Received",
+"10-88: Fire at ____",
+"10-89: Dog Call",
+"10-90: Alarm",
+"10-91: Animal Carcass at ___",
+"10-92: Surveillance (Radar)",
+"10-93: Possible Aircraft Crash",
+"10-94: Gunshot Wound",
+"10-95: Drug Check",
+"10-96: Meal Break",
+"10-97: Hospital Report",
+"10-98: Civil Process",
+"10-99: Warrant Process",
+"10-105: Follow-up Investigation",
+"10-106: Court Appearance",
+"10-107: Vehicle Maintenance",
+"10-108: Building Check",
+"10-109: Attempted Suicide",
+"10-"}
+
+class RadioCodes(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    # Slash Command Definition
+    @app_commands.command(name="10-code", description="Look up the meaning of a police 10-code")
+    @app_commands.describe(code="The code to look up (e.g., 10-20)")
+    async def ten_code(self, interaction: discord.Interaction, code: str):
+        meaning = TEN_CODES.get(code)
+
+        if not meaning:
+            await interaction.response.send_message(
+                f"Code `{code}` not found. Please select one from the list.", 
+                ephemeral=True
+            )
+            return
+
+        embed = discord.Embed(
+            title=f"📟 Radio Reference: {code}",
+            description=f"**Meaning:** {meaning}",
+            color=discord.Color.from_str("#2b2d31")
+        )
+        embed.set_footer(text="Official Department Communication")
+        
+        await interaction.response.send_message(embed=embed)
+
+    # Autocomplete Logic
+    @ten_code.autocomplete('code')
+    async def code_autocomplete(self, interaction: discord.Interaction, current: str):
+        return [
+            app_commands.Choice(name=code, value=code)
+            for code in TEN_CODES.keys() if current.lower() in code.lower()
+        ][:25] # Discord limit is 25 choices
+
+async def setup(bot):
+
+    
+# Welcome System
+
+const { AttachmentBuilder, EmbedBuilder, Events } = require('discord.js');
+const path = require('node:path');
+
+module.exports = {
+    name: Events.GuildMemberUpdate,
+    async execute(oldMember, newMember) {
+        const policeRoleName = "Police Officer"; // Change to your role name
+        const role = newMember.guild.roles.cache.find(r => r.name === policeRoleName);
+
+        if (!role) return;
+
+        // Check if they just got the role (didn't have it before, has it now)
+        const hadRole = oldMember.roles.cache.has(role.id);
+        const hasRole = newMember.roles.cache.has(role.id);
+
+        if (!hadRole && hasRole) {
+            try {
+                const filePath = path.join(__dirname, '../assets/10-codes.pdf');
+                const file = new AttachmentBuilder(filePath);
+
+                const welcomeEmbed = new EmbedBuilder()
+                    .setColor('#0055ff')
+                    .setTitle(`🚔 Welcome to the Force, Officer ${newMember.user.username}! Please read the handbook and make sure to request a callsign.`)
+                    .setDescription('Congratulations on your appointment. To assist you in the field, we have attached your official **10-Code Reference Sheet** below.')
+                    .addFields(
+                        { name: 'Radio Discipline', value: 'Please study these codes to maintain brevity on the net.', inline: false },
+                        { name: 'Support', value: 'Contact High Command if you have any questions regarding your duties.', inline: false }
+                    )
+                    .setTimestamp()
+                    .setFooter({ text: 'Police Department High Command' });    
+
+                // Send the DM
+                await newMember.send({ embeds: [welcomeEmbed], files: [file] });
+                console.log(`[WELCOME] Sent 10-codes to ${newMember.user.tag}`);
+
+            } catch (error) {
+                console.log(`[ERROR] Could not DM ${newMember.user.tag}. DMs might be closed.`);
+            }
+        }
+    },
+};
+
+# --- Plate run
+import discord
+from discord.ext import commands
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv('DISCORD_TOKEN')
+
+# Set up intents for roles and messages
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+# Map Vehicle Tiers to Discord Role IDs
+VEHICLE_PERMISSIONS = {
+    "Tier 1":   , # Replace with actual Role ID
+    "Tier 2":   ,
+    "Tier 3":   
+}
+
+@bot.event
+async def on_ready():
+    print(f'Logged in as {bot.user}')
+
+@bot.command(name="unlock")
+async def unlock_car(ctx, tier: str):
+    """Command to check if a user can use a car tier"""
+    role_id = VEHICLE_PERMISSIONS.get(tier.title())
+    
+    if not role_id:
+        await ctx.send("❌ Invalid tier. Use: Tier 1, Tier 2, or Tier 3.")
+        return
+
+    # Check if user has the specific role ID
+    user_roles = [role.id for role in ctx.author.roles]
+    if role_id in user_roles:
+        await ctx.send(f"✅ Access Granted: You have the required role for {tier}!")
+    else:
+        await ctx.send(f"🚫 Access Denied: You need the {tier} Discord role.")
+
+@bot.command(name="car_rules")
+async def car_rules(ctx):
+    """Displays the regulation rules"""
+    rules = (
+        "**Car Regulations:**\n"
+        "1. No street racing in urban zones.\n"
+        "2. Tier 3 cars require Gold Role.\n"
+        "3. Parking must be in designated slots."
+    )
+    await ctx.send(rules)
+
+bot.run(TOKEN)
+
+@bot.command (Cars)
+{   "Ford Intercepter",
+    "Ford F-150",
+    "Dodge Charger Pursuit",
+    "Ford Police Interceptor Sedan (Taurus)", 
+    "Ford Crown Victoria Police Interceptor",
+    "Ford Explorer Police Interceptor Utility",
+    "Chevrolet Tahoe Police Pursuit Vehicle (PPV)", 
+    "Dodge Durango Pursuit",
+    "Ford Expedition SSV",
+    "Chevrolet Suburban",
+    "Chevrolet Silverado Police Pursuit Vehicle Truck",
+    "Motorcycles",
+    "",}
